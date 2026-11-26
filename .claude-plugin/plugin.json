@@ -1,7 +1,7 @@
 {
   "name": "counterparts-sidebar",
   "displayName": "Counterparts Sidebar",
-  "version": "0.3.54",
+  "version": "0.4.0",
   "description": "The Counterparts sidebar: a pane beside the chat that shows what your counterpart's memory is doing (what came to mind, what was saved, the day's mechanisms, the last dream), with a fox. Installs Counterparts, the memory, with it.",
   "author": {
     "name": "Mike LaPeter",
@@ -13,7 +13,7 @@
   "documentationUrl": "https://github.com/mlapeter/counterparts#readme",
   "supportUrl": "https://github.com/mlapeter/counterparts/issues",
   "privacyPolicyUrl": "https://counterparts.ai/privacy",
-  "license": "MIT",
+  "license": "BUSL-1.1",
   "keywords": [
     "memory",
     "sidebar",
