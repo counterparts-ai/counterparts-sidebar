@@ -108,11 +108,13 @@ import {
   advance,
   fineCells,
   halfCells,
+  laidFx,
   newDirector,
   normDetail,
   pickTier,
   PNG_DIRS,
   pngName,
+  pngPixels,
   runs,
   stage,
   stageRows,
@@ -122,6 +124,7 @@ import {
   trigger,
 } from './fox'
 import type { FoxDetail, FoxEvent, FoxTier, Step } from './fox'
+import { base64 } from './cells'
 import { foxSvg } from './fox-svg'
 import { footer, footerRows, frame, pausedBanner, plainBody } from './pane'
 import type { PaneEls } from './pane'
@@ -986,7 +989,7 @@ async function stageStep($: EngineInterface, gen: number): Promise<void> {
       const args =
         tier === 'basic'
           ? { requestId: PANE, key: 'stage', cells: halfCells(step), columns: STAGE_COLS, rows: stageRows('basic') }
-          : { requestId: PANE, key: 'stage', source: pngFile(step), columns: IMAGE_COLS, rows: IMAGE_ROWS }
+          : { requestId: PANE, key: 'stage', source: imageSource(step), columns: IMAGE_COLS, rows: IMAGE_ROWS }
       // Not awaited: the next wait is set below at once, whatever the blit's answer.
       quiet(
         (async () => {
@@ -1038,6 +1041,33 @@ function pngFile(step: Step): { file: string; format: 'png' } {
   return { file: `${stage.pngDir ?? ''}/${pngName(step)}`, format: 'png' }
 }
 
+type RgbaSource = { rgba: string; width: number; height: number }
+
+/** Run-time pictures made lately, by stepKey (a moment draws a handful; a few kept so a redraw and its blit share one). */
+const laidPictures = new Map<string, RgbaSource>()
+const LAID_KEEP = 8
+
+/**
+ * The Image's source for a step: its PNG file, or, for effects no PNG holds (round 9 batch 4: the butterfly, the
+ * sneeze's droplets, the beetle and its dust, the nap's twitch ticks), the frame with them laid over as raw pixels
+ * (`fox.ts#pngPixels`, about 220 KB a picture, base64), which the engine hands the terminal as it does a file's.
+ */
+function imageSource(step: Step): { file: string; format: 'png' } | RgbaSource {
+  if (!laidFx(step)) return pngFile(step)
+  const key = stepKey(step)
+  const known = laidPictures.get(key)
+  if (known !== undefined) return known
+  const px = pngPixels(step)
+  if (px === null) return pngFile(step)
+  const made = { rgba: base64(px.rgba), width: px.width, height: px.height }
+  laidPictures.set(key, made)
+  for (const k of laidPictures.keys()) {
+    if (laidPictures.size <= LAID_KEEP) break
+    laidPictures.delete(k)
+  }
+  return made
+}
+
 /** The folder of the fox's PNGs under the plugin's, or null when neither place holds them. */
 async function findPngDir($: EngineInterface): Promise<string | null> {
   const root = $.plugin.root.replace(/[/\\]+$/, '')
@@ -1078,7 +1108,7 @@ function stageElement(els: ReturnType<EngineInterface['ui']['resolve']>, tier: F
     const { Box, Image } = els
     return (
       <Box key="stage-box" flexDirection="row" paddingLeft={IMAGE_X0}>
-        <Image key="stage" source={pngFile(step)} columns={IMAGE_COLS} rows={IMAGE_ROWS} alt="a small fox" />
+        <Image key="stage" source={imageSource(step)} columns={IMAGE_COLS} rows={IMAGE_ROWS} alt="a small fox" />
       </Box>
     )
   }
@@ -1282,6 +1312,8 @@ export const register: Register = on => {
       // the fox takes it so only until a turn's end was heard (`turnCall` in fox.ts). An agent's: it is alive.
       if (e.agentId === undefined) await foxEvent($, 'turnCall').catch(() => undefined)
       else await agentLife($, e.agentId).catch(() => undefined)
+      // A web search or fetch in the main loop: he sniffs the air (fox.ts SESSION: at work, cooled, dropped when held).
+      if (e.agentId === undefined && (name === 'WebSearch' || name === 'WebFetch')) await foxEvent($, 'web').catch(() => undefined)
       // The fox dreams while this session's dream runs.
       if (ours?.tool === 'dream') await foxEvent($, 'dream').catch(() => undefined)
       let ran: Awaited<ReturnType<typeof next>>
@@ -1293,10 +1325,14 @@ export const register: Register = on => {
       }
       // The Agent tool answered: a background agent has started (its own turn.start says so too).
       if (name === 'Agent') await syncAgents($).catch(() => undefined)
+      // A main-loop call that failed (not one the person refused): he shakes it off (fox.ts SESSION).
+      if (e.agentId === undefined && ran.isError === true && ran.deny === undefined) await foxEvent($, 'fail').catch(() => undefined)
       if (ran.deny !== undefined || ran.isError === true) return ran
       if (ours === null) return ran
       // Core's first-meeting tool ran: the fox says hello.
       if (ours.tool === 'meet') await foxEvent($, 'hello').catch(() => undefined)
+      // The session's own end, written down: its turn's end settles the fox in (fox.ts SESSION, `bye`).
+      if (ours.tool === 'session_end' && e.agentId === undefined) await foxEvent($, 'bye').catch(() => undefined)
       try {
         const args = e as unknown as Record<string, unknown>
         const opened = openedIds(name, args)
@@ -1405,6 +1441,9 @@ export const register: Register = on => {
 
   // a /clear (or a resume) goes on under another session id, and no session.start fires for it
   on('session.end', async ($, e, next) => {
+    // The pane outlasts a /clear (the engine's ui.open doc): the session ended, so the fox settles in. The other
+    // reasons end the process or this plugin (the pane goes with it); a resume is not known to keep it, so not wired.
+    if (e.reason === 'clear') await foxEvent($, 'bye').catch(() => undefined)
     if (e.reason === 'clear' || e.reason === 'resume') {
       run.session = ''
       run.startedAt = await $.clock.now()

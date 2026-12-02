@@ -29,6 +29,7 @@
 
 import { encodeCells } from './cells'
 import { FOX_FINAL } from './fox-art'
+import { FOX_NATIVE } from './fox-art-native'
 import { SEXTANT_FRAMES } from './fox-art-sextant'
 
 /** The art, its sextant frames joined back in (they live in a module of their own: fox-art-sextant.ts). */
@@ -163,9 +164,27 @@ export const WORK = {
  * as the moment it stands in for.
  */
 const VARIANTS = ART.variants as unknown as Readonly<Record<'note' | 'came', Readonly<Record<string, number>>>>
-const VARIANT_OF: Readonly<Record<string, string>> = Object.fromEntries(
-  Object.entries(VARIANTS).flatMap(([base, w]) => Object.keys(w).map(v => [v, base])),
-)
+
+/**
+ * Sleep and lying down (round 9 batch 4, the art's `sleep`): each nap pass is drawn by `napWeights` and each dream pass
+ * by `dreamWeights` (a twitch of the paw or the ear now and then: `napPaw`, `napEar`, `dreamPaw`, `dreamEar`, whole
+ * passes of the same length with the twitch inside), and with probability `circleP` he gets comfortable first
+ * (`circleIn`: up tall, a look back at his tail, the tail sweeping) in place of the plain `lieIn`. Like note's and came's,
+ * these variants carry their base moment's name (`nap`, `dream`, `lieIn`), so HELD and everything else keyed on a
+ * moment's name treat them as the moment they stand in for.
+ */
+export const SLEEP = ART.sleep as unknown as {
+  readonly napWeights: Readonly<Record<string, number>>
+  readonly dreamWeights: Readonly<Record<string, number>>
+  readonly circleP: number
+}
+
+const VARIANT_OF: Readonly<Record<string, string>> = {
+  ...Object.fromEntries(Object.entries(VARIANTS).flatMap(([base, w]) => Object.keys(w).map(v => [v, base]))),
+  ...Object.fromEntries(Object.keys(SLEEP.napWeights).map(v => [v, 'nap'])),
+  ...Object.fromEntries(Object.keys(SLEEP.dreamWeights).map(v => [v, 'dream'])),
+  circleIn: 'lieIn',
+}
 
 export function momentSteps(name: string): Step[] {
   const k = name.startsWith('oversee') ? KITS.overseeStretch : 1
@@ -200,7 +219,8 @@ export function stepKey(s: Pick<Step, 'frame' | 'fx'>): string {
  * the idle clock starts there.
  */
 export type Director = {
-  mode: 'idle' | 'lie' | 'nap' | 'dream' | 'work'
+  /** `wrap`: settled in at the session's end (`settleIn`), holding `tailWrap` until someone is there again (SESSION). */
+  mode: 'idle' | 'lie' | 'nap' | 'dream' | 'work' | 'wrap'
   queue: Step[]
   cur: Step
   /** When `cur` ends. */
@@ -265,11 +285,38 @@ export type Director = {
   feelAt: number
   /** The variant of `note` and of `came` played last: the next one is another. */
   lastVariant: { note: string | null; came: string | null }
+  /** When the main turn last began (from none: a prompt, its start, a main-loop call opening it): FOCUS counts from here. */
+  turnSince: number
+  /** The focus face has come in this turn (`focusIn` played): the work schedule holds `focus` from here, no second focusIn. */
+  focused: boolean
+  /** The last sign of someone there or something running: a prompt, a turn, a call, a model request, an agent's life. */
+  lifeAt: number
+  /** When sniffAir and shakeOff last began (SESSION's cooldowns). */
+  sniffAt: number
+  shakeAt: number
+  /** The session_end tool call ran in this turn: its end plays `settleIn` in place of content (SESSION). */
+  bye: boolean
+  /** Settled in: where he rests when no turn or agent runs (`restMode` says `wrap`) until someone is there again. */
+  wrap: boolean
+  /** When an agent's end was last heard: a main turn starting soon after reads its report (SESSION.reportTurnMs). */
+  agentEndAt: number
+  /**
+   * The cooldown clocks a moment set as it began, each with the value it replaced: a moment cut before it played out
+   * (a save or a recall replaces the queue, a dream begins) gives them back (`refundCut`), so it spends nothing.
+   */
+  coolPrev: Partial<Record<string, readonly (readonly [CoolKey, number])[]>>
 }
+
+/** A cooldown clock: a mechanism moment's, the feelings', sniffAir's or shakeOff's. */
+type CoolKey = MechMoment | 'feel' | 'sniff' | 'shake' | 'burst'
 
 const STILL: Step = { frame: 'idle', ms: 0, fx: [], moment: 'rest' }
 const STILL_LIE: Step = { frame: 'lie0', ms: 0, fx: [], moment: 'lieRest' }
 const STILL_WORK: Step = { frame: 'perk', ms: 0, fx: [], moment: 'work' }
+/** A long turn's rest face (FOCUS): `focus`, ears forward, a flat brow. Its moment is the work schedule's own. */
+const STILL_FOCUS: Step = { frame: 'focus', ms: 0, fx: [], moment: 'focus' }
+/** Settled in at the session's end: the tail wrapped round his feet (SESSION). */
+const STILL_WRAP: Step = { frame: 'tailWrap', ms: 0, fx: [], moment: 'wrapRest' }
 
 /**
  * The kits (round 9 batch 1, 2026-12-01): while agents run he oversees one small fox per agent at his feet, up to
@@ -289,28 +336,97 @@ export const KITS = {
 } as const
 
 /** The memory mechanisms' moments, heard on the status poll (`feed.ts#mechMoments`). */
-export type MechMoment = 'reminded' | 'linked' | 'letGo'
+export type MechMoment = 'reminded' | 'linked' | 'letGo' | 'weighed' | 'settled' | 'weighSettle' | 'merged' | 'becameCore'
+
+const MECH_MOMENTS: readonly MechMoment[] = ['reminded', 'linked', 'letGo', 'weighed', 'settled', 'weighSettle', 'merged', 'becameCore']
 
 /**
- * The mechanism moments (round 9 batch 1): `reminded` (a reminder came due), `linked` (memories linked), `letGo`
- * (forgetting, calm). Rows arrive in bursts, so one poll plays at most one, the highest `rank`; one heard within
- * `burstMs` of the last one beginning is the same burst and plays nothing. One heard while another moment holds the
- * stage (hello, a dream, a save, a get-up, the kits hopping) waits for it in one slot (a higher rank replaces a
- * lower), and is dropped if it would start more than `staleMs` after it was heard. `cooldownMs`: letGo and linked
- * fire tens of times a day (Mike's counts, 2026-12-01: forgetting 91, association 52, prospective 7), so each plays
- * at most once in that long; reminded has none. Napping, only reminded wakes him: letGo and linked are dropped.
+ * The mechanism moments (round 9 batch 1 and 3): `reminded` (a reminder came due), `linked` (memories linked), `letGo`
+ * (forgetting, calm); batch 3's `weighed` (a contradiction noticed or a revision weighed: thought dots, a glance between
+ * two points), `settled` (one settled: a green check), `weighSettle` (both heard in one poll: the dots, then the check),
+ * `merged` (memories merged: two paper notes patted into one) and `becameCore` (a memory became core: a gold star on
+ * his chest). Rows arrive in bursts, so one poll plays at most one, the highest `rank`; one heard within `burstMs` of the
+ * last one beginning is the same burst and plays nothing, except a settled within `settleAfterWeighMs` of a weighed
+ * beginning (the "…" then the "✓": it waits for weighed to end, then plays). One heard while another moment holds the
+ * stage (hello, a dream, a save, a get-up, the kits hopping) waits for it in one slot (a higher rank replaces a lower; a
+ * settled meeting a weighed waiting there makes it weighSettle), and is dropped if it would start more than `staleMs`
+ * after it was heard. `cooldownMs`: each at most once in that long (Mike's counts, 2026-12-01: forgetting 91 a day,
+ * association 52, consolidation 19, reconsolidation and interference about 12 each, prospective 7); reminded and
+ * becameCore have none. weighSettle is a weighed and a settled: it begins (and is held by) both their clocks, and with
+ * one of them cooling it plays the other alone. Napping or settled in, only `wakes` get him up: the rest are dropped.
  */
 export const MECH = {
-  rank: { reminded: 3, linked: 2, letGo: 1 } as Readonly<Record<MechMoment, number>>,
+  rank: { reminded: 3, becameCore: 2.6, settled: 2.2, weighSettle: 2.2, linked: 2, merged: 1.6, weighed: 1.3, letGo: 1 } as Readonly<Record<MechMoment, number>>,
   burstMs: 30000,
   staleMs: 20000,
-  cooldownMs: 10 * 60000,
-  cooled: ['letGo', 'linked'] as readonly MechMoment[],
+  cooldownMs: { letGo: 10 * 60000, linked: 10 * 60000, merged: 10 * 60000, weighed: 5 * 60000, settled: 5 * 60000 } as Readonly<Partial<Record<MechMoment, number>>>,
+  settleAfterWeighMs: 60000,
+  wakes: ['reminded', 'becameCore'] as readonly MechMoment[],
 } as const
 
-export function isMechMoment(v: string): v is MechMoment {
-  return v === 'reminded' || v === 'linked' || v === 'letGo'
+/** The cooldown clocks a mechanism moment begins and is held by: weighSettle is a weighed and a settled. */
+function mechClocks(m: MechMoment): readonly MechMoment[] {
+  return m === 'weighSettle' ? ['weighed', 'settled'] : [m]
 }
+
+/** Whether a mechanism moment's own clock (one of its clocks) is still cooling. */
+function mechCooling(d: Director, m: MechMoment, now: number): boolean {
+  const ms = MECH.cooldownMs[m]
+  return ms !== undefined && now - (d.mechAt[m] ?? -Infinity) < ms
+}
+
+/**
+ * What a mechanism moment heard now may play, its cooldowns considered, or null: weighSettle with the settled clock
+ * cooling plays weighed alone, with the weighed clock cooling settled alone, with both nothing.
+ */
+function uncooled(d: Director, m: MechMoment, now: number): MechMoment | null {
+  if (m !== 'weighSettle') return mechCooling(d, m, now) ? null : m
+  const w = !mechCooling(d, 'weighed', now), st = !mechCooling(d, 'settled', now)
+  return w && st ? 'weighSettle' : w ? 'weighed' : st ? 'settled' : null
+}
+
+export function isMechMoment(v: string): v is MechMoment {
+  return (MECH_MOMENTS as readonly string[]).includes(v)
+}
+
+/**
+ * The session's moments (round 9 batch 3), and how they pace:
+ * - `sniffAir`: a web search or fetch begins in the main loop, at work: nose up, two sniffs of the air. At most once in
+ *   `sniffAirCooldownMs`; one while something holds the stage is dropped (stale news), and spends nothing.
+ * - `shakeOff`: a main-loop tool call ends in an error (not a refusal by the person): ears flat, a quick shake. At most
+ *   once in `shakeOffCooldownMs`; dropped likewise when held.
+ * - `welcome`: a prompt after `welcomeAfterMs` with no prompt, turn, call or agent life: a stretch and a hello in place
+ *   of the tilt (`welcomeNap` from the nap, in place of the nap's own get-up; from lying, he sits up first).
+ * - `settleIn`: the session_end tool call marks its turn, and that turn's end plays settleIn (the tail wrapped round his
+ *   feet) in place of content; so does a /clear (`session.end` with `clear`: the pane outlasts it). He then holds
+ *   `tailWrap`: what the rest of that turn does (its steps, calls and end), a slash command, the poll's rows do not
+ *   unwrap him, nor do background agents ending and the turn reading their report (one starting within
+ *   `reportTurnMs` of an agent's end). A prompt, any other turn (a slash command running the model, a /loop, a peer's
+ *   message), an agent starting, a save, something coming to mind or hello does: `settleOut` first. Napping's rule holds settled in too: only MECH.wakes get him up; feelings are skipped.
+ */
+export const SESSION = {
+  sniffAirCooldownMs: 2 * 60000,
+  shakeOffCooldownMs: 3 * 60000,
+  welcomeAfterMs: 20 * 60000,
+  /**
+   * Settled in, a main turn starting gets him up (a slash command or skill running the model, a /loop, a message from
+   * a peer or the SDK: he is not curled up while visibly working), except one starting within this long of an agent's
+   * end: that is the main loop reading the agent's report (a task notification), and he stays wrapped.
+   */
+  reportTurnMs: 10000,
+} as const
+
+/**
+ * A long turn's rest face (round 9 batch 3): once the main turn has run `afterMs`, the work schedule holds `focus` (ears
+ * forward, a flat brow) instead of `perk`, `focusIn` once on the change, and draws `weights` (the tail tip, a slow
+ * blink; no wag, no glance) after holds of `holdMs`: calmer and steadier. The kits' oversee loop (agents running) wins:
+ * it keeps its own faces. Work's end ends it as ever.
+ */
+export const FOCUS = {
+  afterMs: 2 * 60000,
+  holdMs: [3000, 7000],
+  weights: { focusTail: 3, focusBlink: 2 } as Readonly<Record<string, number>>,
+} as const
 
 /** The feelings' moments (round 9 batch 2), one per family. */
 export type FeelMoment = 'feelJoy' | 'feelProud' | 'feelWarm' | 'feelCalm' | 'feelCurious' | 'feelSad' | 'feelUneasy' | 'feelAngry'
@@ -388,16 +504,22 @@ const KIT_MOMENT = /^(oversee|kitIn|kitBack)[1-3]$/
 const isKitMoment = (m: string): boolean => KIT_MOMENT.test(m)
 
 /** What the work schedule plans: the hold and the moments it draws from (the kits' loop among them). */
-const WORK_PLANNED = new Set(['work', ...Object.keys(WORK.weights), 'oversee1', 'oversee2', 'oversee3'])
+const WORK_PLANNED = new Set(['work', ...Object.keys(WORK.weights), 'oversee1', 'oversee2', 'oversee3', 'focus', 'focusIn', ...Object.keys(FOCUS.weights)])
 
 /**
  * Moments of what really happened, and the get-ups before them: a change between working and resting
  * lets these play out. The schedule's own (a hold, a blink, the tail) are cut, behind a blink.
  */
-const REAL = new Set(['came', 'cameLie', 'note', 'hello', 'napOut', 'lieOut', 'bridge', 'kitIn1', 'kitIn2', 'kitIn3', 'kitBack1', 'kitBack2', 'kitBack3', 'reminded', 'linked', 'letGo', ...FEEL_MOMENTS])
+const REAL = new Set(['came', 'cameLie', 'note', 'hello', 'napOut', 'lieOut', 'bridge', 'kitIn1', 'kitIn2', 'kitIn3', 'kitBack1', 'kitBack2', 'kitBack3', ...MECH_MOMENTS, ...FEEL_MOMENTS, 'sniffAir', 'shakeOff', 'welcome', 'welcomeNap', 'settleIn', 'settleOut'])
+
+/**
+ * Idle moments a prompt (or a turn, a call) lets finish once begun, then the tilt (round 9 batch 4): the pounce, so a
+ * prompt mid-hop does not cut him out of the air. One planned and not yet begun is dropped as the others are.
+ */
+const PLAYS_OUT: ReadonlySet<string> = new Set(['pounce'])
 
 /** Moments a mechanism moment never cuts: it waits for them (MECH). */
-const HELD = new Set([...REAL, 'tilt', 'content', 'napIn', 'lieIn', 'lieNapIn', 'dream'])
+const HELD = new Set([...REAL, ...PLAYS_OUT, 'tilt', 'content', 'napIn', 'lieIn', 'lieNapIn', 'dream'])
 
 /** Whether something a mechanism moment must not cut is on screen (its own step, not a hold joined to it) or queued. */
 function stageHeld(d: Director, now: number): boolean {
@@ -405,7 +527,7 @@ function stageHeld(d: Director, now: number): boolean {
 }
 
 export function newDirector(now: number): Director {
-  return { mode: 'idle', queue: [], cur: STILL, until: now, stepEnd: now, turn: 'none', turnAt: -Infinity, endAt: -Infinity, idleSince: now, napSince: 0, dreamSince: 0, fresh: true, busy: 0, busySince: 0, noteAt: -Infinity, saveAt: -Infinity, agents: new Map(), quietAgents: new Set(), workSince: now, workEndAt: -Infinity, contentAt: -Infinity, kits: 0, overseeAt: 0, pending: null, mechAt: {}, mechLast: -Infinity, feelAt: -Infinity, lastVariant: { note: null, came: null } }
+  return { mode: 'idle', queue: [], cur: STILL, until: now, stepEnd: now, turn: 'none', turnAt: -Infinity, endAt: -Infinity, idleSince: now, napSince: 0, dreamSince: 0, fresh: true, busy: 0, busySince: 0, noteAt: -Infinity, saveAt: -Infinity, agents: new Map(), quietAgents: new Set(), workSince: now, workEndAt: -Infinity, contentAt: -Infinity, kits: 0, overseeAt: 0, pending: null, mechAt: {}, mechLast: -Infinity, feelAt: -Infinity, lastVariant: { note: null, came: null }, turnSince: -Infinity, focused: false, lifeAt: now, sniffAt: -Infinity, shakeAt: -Infinity, bye: false, wrap: false, agentEndAt: -Infinity, coolPrev: {} }
 }
 
 /** How many agents run now: what the kits count. */
@@ -427,27 +549,63 @@ function kitSteps(d: Director): Step[] {
   return out
 }
 
+function coolGet(d: Director, k: CoolKey): number {
+  return k === 'feel' ? d.feelAt : k === 'sniff' ? d.sniffAt : k === 'shake' ? d.shakeAt : k === 'burst' ? d.mechLast : (d.mechAt[k] ?? -Infinity)
+}
+
+function coolSet(d: Director, k: CoolKey, at: number): void {
+  if (k === 'feel') d.feelAt = at
+  else if (k === 'sniff') d.sniffAt = at
+  else if (k === 'shake') d.shakeAt = at
+  else if (k === 'burst') d.mechLast = at
+  else d.mechAt[k] = at
+}
+
+/** A cooled moment begins: its clocks read now, and what they read before is kept for a cut (`refundCut`). */
+function beginCool(d: Director, moment: string, keys: readonly CoolKey[], now: number): void {
+  d.coolPrev[moment] = keys.map((k): readonly [CoolKey, number] => [k, coolGet(d, k)])
+  for (const k of keys) coolSet(d, k, now)
+}
+
+/**
+ * The queue is about to be replaced (a save, something coming to mind, hello, a dream): a cooled moment on screen and
+ * not over, or still queued, is cut before it played out, so its clocks go back to what they read before it began
+ * (#892's review: a feeling cut by a save had spent its cooldown for nothing).
+ */
+function refundCut(d: Director, now: number): void {
+  const cut = new Set(d.queue.map(st => st.moment))
+  if (now < d.stepEnd) cut.add(d.cur.moment)
+  for (const m of cut) {
+    const prev = d.coolPrev[m]
+    if (prev === undefined) continue
+    for (const [k, at] of prev) coolSet(d, k, at)
+    delete d.coolPrev[m]
+  }
+}
+
 /** A mechanism moment's steps, from where he is (up from lying or a nap first); it counts as begun now. */
 function mechSteps(d: Director, m: MechMoment, now: number, up = true): Step[] {
-  d.mechAt[m] = now
+  // the burst clock too: a moment cut before it played out does not hold the next one off as its burst
+  beginCool(d, m, [...new Set<CoolKey>([m, ...mechClocks(m), 'burst'])], now)
   d.mechLast = now
   d.idleSince = now
   const steps = [...(up ? getUp(d) : []), ...momentSteps(m)]
-  // Up from lying or a nap: sitting (or at work) from here.
-  if (d.mode === 'lie' || d.mode === 'nap') d.mode = restMode(d)
+  // Up from lying, a nap or settled in: sitting (or at work) from here.
+  if (d.mode === 'wrap') d.wrap = false
+  if (d.mode === 'lie' || d.mode === 'nap' || d.mode === 'wrap') d.mode = restMode(d)
   return steps
 }
 
 /** A feeling's steps, from where he is (sitting or at work: from the work face, a blink first); it counts as begun now. */
 function feelSteps(d: Director, m: FeelMoment, now: number, up = true): Step[] {
-  d.feelAt = now
+  beginCool(d, m, ['feel'], now)
   d.idleSince = now
   return [...(up ? getUp(d) : []), ...momentSteps(m)]
 }
 
-/** Whether a feeling may play where he is: not lying down or napping (nor settling into either). */
+/** Whether a feeling may play where he is: not lying down, napping or settled in (nor settling into either). */
 function feelAllowed(d: Director): boolean {
-  return d.mode !== 'lie' && d.mode !== 'nap'
+  return d.mode !== 'lie' && d.mode !== 'nap' && d.mode !== 'wrap'
 }
 
 /** Which variant of `note` or `came` plays now: by the art's weights, never the one played last. */
@@ -520,11 +678,17 @@ function expireWork(d: Director, now: number): boolean {
   if (now - d.turnAt < (d.turn === 'asked' ? WORK.askMs : WORK.quietMs)) return false
   d.turn = 'none'
   d.idleSince = now
+  // An end never heard is not the session_end turn's end seen: the plain blink, no settling in.
+  d.bye = false
+  d.focused = false
   return true
 }
 
-/** Where he rests when nothing plays: at work while a turn runs, else sitting idle. */
-function restMode(d: Director): 'work' | 'idle' {
+/** Where he rests when nothing plays: at work while a turn or an agent runs, else sitting idle (settled in, after settleIn). */
+function restMode(d: Director): 'work' | 'idle' | 'wrap' {
+  // Settled in, he stays so whatever still runs (a background agent, the turn reading its report) until something
+  // gets him up and clears `wrap` (a prompt, a save, a recall, hello, an agent starting, reminded or becameCore).
+  if (d.wrap) return 'wrap'
   return d.turn === 'none' && d.agents.size === 0 ? 'idle' : 'work'
 }
 
@@ -536,9 +700,19 @@ const CONTENT_SEEN_MS = 650
  * stretch's content already played) the plain blink back to the sitting face.
  */
 function endWork(d: Director, now: number, expired = false): Step[] {
+  // The turn the session_end call ran in ends: he settles in, in place of content (SESSION).
+  if (d.bye && !expired) return settle(d)
   if (expired || now - d.workSince < WORK.contentAfterMs || d.contentAt >= d.workSince) return momentSteps('bridge')
   d.contentAt = now
   return momentSteps('content')
+}
+
+/** He settles in (settleIn) and holds the wrap from here: the session_end turn's end, or a /clear. */
+function settle(d: Director): Step[] {
+  d.bye = false
+  d.wrap = true
+  if (d.mode === 'idle') d.mode = 'wrap'
+  return momentSteps('settleIn')
 }
 
 /** A get-up going to work ends on its blink: the sitting face it would end on is left out, so the alert face follows the blink. */
@@ -549,19 +723,29 @@ function upTo(steps: Step[], to: Director['mode']): Step[] {
 /** A dream that never said it ended stops after this long. */
 export const DREAM_MAX_MS = 20 * 60000
 
+/**
+ * One of `weights`' keys, by weight. A draw at the very top (`rand()` 1, or float rounding leaving `r` at 0) takes the
+ * last key with a weight (#892's review: it fell back to `fallback`, which for a variant could be the one excluded as
+ * played last); `fallback` only when no key has any.
+ */
 function pick(rand: () => number, weights: Readonly<Record<string, number>>, fallback: string): string {
   const total = Object.values(weights).reduce((a, b) => a + b, 0)
   let r = rand() * total
+  let last = fallback
   for (const [k, v] of Object.entries(weights)) {
+    if (v <= 0) continue
+    last = k
     r -= v
     if (r < 0) return k
   }
-  return fallback
+  return last
 }
 
 /** How a frame holds him: sitting, lying (the loaf) or asleep. A real event gets him up from where he is. */
-export function poseOf(frame: string): 'sit' | 'lie' | 'asleep' {
-  if (frame === 'nap0' || frame === 'nap1') return 'asleep'
+export function poseOf(frame: string): 'sit' | 'lie' | 'asleep' | 'wrap' {
+  // nap0, nap1 and the twitches (napPaw, napEar): an event on a twitch still gets him up behind napOut.
+  if (frame.startsWith('nap')) return 'asleep'
+  if (frame.startsWith('tailWrap')) return 'wrap'
   return frame.startsWith('lie') ? 'lie' : 'sit'
 }
 
@@ -589,7 +773,7 @@ function plan(d: Director, now: number, rand: () => number): void {
         d.queue.push(...feelSteps(d, p.moment, now))
         return
       }
-    } else if (now - p.at <= MECH.staleMs && (d.mode !== 'nap' || p.moment === 'reminded')) {
+    } else if (now - p.at <= MECH.staleMs && ((d.mode !== 'nap' && d.mode !== 'wrap') || MECH.wakes.includes(p.moment))) {
       d.queue.push(...mechSteps(d, p.moment, now))
       return
     }
@@ -602,7 +786,17 @@ function plan(d: Director, now: number, rand: () => number): void {
       d.queue.push(...upTo(momentSteps('napOut'), d.mode))
       return
     }
-    d.queue.push(...momentSteps('dream'))
+    d.queue.push(...momentSteps(pick(rand, SLEEP.dreamWeights, 'dream')))
+    return
+  }
+  if (d.mode === 'wrap') {
+    // The session_end turn ended while a moment played out (its end left to the plan): settleIn first.
+    if (d.bye) {
+      d.queue.push(...settle(d))
+      return
+    }
+    // Settled in: the wrap holds until someone is there (a prompt, a save, an agent starting: `trigger`).
+    d.queue.push({ ...STILL_WRAP, ms: 60000 })
     return
   }
   if (d.mode === 'nap') {
@@ -612,12 +806,20 @@ function plan(d: Director, now: number, rand: () => number): void {
       d.queue.push(...momentSteps('napOut'))
       return
     }
-    d.queue.push(...momentSteps('nap'))
+    d.queue.push(...momentSteps(pick(rand, SLEEP.napWeights, 'nap')))
     return
   }
   if (d.mode === 'work') {
     expireWork(d, now)
     expireAgents(d, now)
+    // Marked for the session's end with no main turn running (agents only, after a dream): settle in now, kits home.
+    if (d.bye && d.turn === 'none') {
+      d.wrap = true
+      d.mode = 'wrap'
+      d.workEndAt = now
+      d.queue.push(...kitSteps(d), ...settle(d))
+      return
+    }
     if (restMode(d) === 'idle') {
       d.mode = 'idle'
       d.idleSince = now
@@ -628,12 +830,16 @@ function plan(d: Director, now: number, rand: () => number): void {
     }
     // From any face but the alert one or a blink (a moment ended on the sitting face, the notepad or hello, or
     // work began from a still hold), a blink first, never a cut. The work schedule's own moments go on as they are.
-    const fromFace = !WORK_PLANNED.has(d.cur.moment) && !isKitMoment(d.cur.moment) && d.cur.frame !== 'blink' && d.cur.frame !== 'perk'
-    if (fromFace) d.queue.push(...momentSteps('bridge'))
+    const fromFace = !WORK_PLANNED.has(d.cur.moment) && !isKitMoment(d.cur.moment) && d.cur.frame !== 'blink' && d.cur.frame !== 'perk' && d.cur.frame !== 'focus'
+    // A long turn's focus face comes in behind its own blink (focusIn), so not behind a second one.
+    const focusIn = d.kits === 0 && kitTarget(d) === 0 && !d.focused && d.turn !== 'none' && now - d.turnSince >= FOCUS.afterMs
+    if (fromFace && !focusIn) d.queue.push(...momentSteps('bridge'))
     // The kits: hop in or back to the running count, then oversee them; none, the plain work face.
     const hops = kitSteps(d)
     if (hops.length > 0) {
       d.overseeAt = 0
+      // From the focus face the kits' hop (which starts on the alert face) comes behind a blink, never a cut.
+      if (!fromFace && d.cur.frame.startsWith('focus')) d.queue.push(...momentSteps('bridge'))
       d.queue.push(...hops)
       return
     }
@@ -646,7 +852,25 @@ function plan(d: Director, now: number, rand: () => number): void {
       d.overseeAt = i + OVERSEE_CHUNK >= loop.length ? 0 : i + OVERSEE_CHUNK
       return
     }
+    // A main turn that has run FOCUS.afterMs: the focus face (focusIn once), calmer moments, longer holds.
+    if (focusIn) {
+      d.focused = true
+      d.queue.push(...momentSteps('focusIn'))
+      return
+    }
+    if (d.focused) {
+      // Back to the focus face from the alert one (the kits gone home end on perk): a blink between, never a cut.
+      const onFocus = d.cur.frame === 'blink' || d.cur.frame.startsWith('focus')
+      if (!fromFace && !onFocus) d.queue.push(...momentSteps('bridge'))
+      holdThen(d, STILL_FOCUS, pick(rand, FOCUS.weights, 'focusBlink'), now, Infinity, FOCUS.holdMs, rand)
+      return
+    }
     holdThen(d, STILL_WORK, pick(rand, WORK.weights, 'workWag'), now, Infinity, WORK.holdMs, rand)
+    return
+  }
+  // The session_end turn ended while a moment played out (its end left to the plan): he settles in now.
+  if (d.bye && d.mode === 'idle') {
+    d.queue.push(...settle(d))
     return
   }
   const since = idleFrom(d, now)
@@ -671,7 +895,8 @@ function plan(d: Director, now: number, rand: () => number): void {
   const lieAt = since + SCHEDULE.lieAfterMs
   if (now >= lieAt) {
     d.mode = 'lie'
-    d.queue.push(...momentSteps('lieIn'))
+    // Now and then he gets comfortable first (circleIn, named lieIn): not on the catch-up path straight to a nap.
+    d.queue.push(...momentSteps(rand() < SLEEP.circleP ? 'circleIn' : 'lieIn'))
     return
   }
   if (d.fresh) {
@@ -744,8 +969,20 @@ export function advance(d: Director, now: number, rand: () => number = Math.rand
  * turn that writes for a long while without calling a tool stays at work.
  * `look`: the person ran a slash command: someone is there, so he gets up
  * and the idle clock starts over, as for a prompt, but it is not work.
+ *
+ * Round 9 batch 3 (SESSION): `web`, a main-loop WebSearch or WebFetch began
+ * (sniffAir); `fail`, a main-loop call ended in an error, not a refusal
+ * (shakeOff); `bye`, the session_end tool call ran in the main loop, or a
+ * /clear ended the session with the pane still up (settleIn at the turn's end,
+ * or now when no turn runs).
  */
-export type FoxEvent = 'came' | 'note' | 'hello' | 'dream' | 'dreamEnd' | 'prompt' | 'busy' | 'busyEnd' | 'turn' | 'turnEnd' | 'turnCall' | 'step' | 'look' | 'agents' | 'agentLife' | 'agentEnd' | MechMoment | FeelMoment
+export type FoxEvent = 'came' | 'note' | 'hello' | 'dream' | 'dreamEnd' | 'prompt' | 'busy' | 'busyEnd' | 'turn' | 'turnEnd' | 'turnCall' | 'step' | 'look' | 'agents' | 'agentLife' | 'agentEnd' | 'web' | 'fail' | 'bye' | MechMoment | FeelMoment
+
+/** What he does as a prompt lands: `came` follows any of them as it follows the tilt. */
+const LOOKS_UP: ReadonlySet<string> = new Set(['tilt', 'welcome', 'welcomeNap'])
+
+/** The events that are someone there or something running, for SESSION.welcomeAfterMs. */
+const LIFE: ReadonlySet<FoxEvent> = new Set<FoxEvent>(['prompt', 'turn', 'turnCall', 'busy', 'busyEnd', 'step', 'agentLife', 'agentEnd'])
 
 /**
  * What gets him up from the pose on screen, so an event's first frame never
@@ -754,10 +991,15 @@ export type FoxEvent = 'came' | 'note' | 'hello' | 'dream' | 'dreamEnd' | 'promp
  * sitting face (`bridge`).
  */
 function getUp(d: Director): Step[] {
-  const pose = poseOf(d.cur.frame)
+  return upFrom(d.cur.frame)
+}
+
+/** The get-up from a frame (getUp's, for a frame still to come: the last of a moment that plays out). */
+function upFrom(f: string): Step[] {
+  const pose = poseOf(f)
   if (pose === 'asleep') return momentSteps('napOut')
   if (pose === 'lie') return momentSteps('lieOut')
-  const f = d.cur.frame
+  if (pose === 'wrap') return momentSteps('settleOut')
   return f === 'idle' || f === 'blink' || f === 'drowsy' ? [] : momentSteps('bridge')
 }
 
@@ -821,6 +1063,10 @@ function recount(d: Director, now: number): boolean {
  */
 export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly string[] = [], rand: () => number = Math.random): boolean {
   const pose = poseOf(d.cur.frame)
+  // Quiet this long (no prompt, turn, call, model request or agent's life) before a prompt: he welcomes the person
+  // back (SESSION). Mechanism moments, feelings, a slash command and the schedule's own naps are not life.
+  const welcomeBack = ev === 'prompt' && now - d.lifeAt >= SESSION.welcomeAfterMs
+  if (LIFE.has(ev) || (ev === 'agents' && agents.length > 0)) d.lifeAt = now
   // An agent's loop made a model request, a call or began a turn: a sign of life for it, before any expiry looks
   // (one at the boundary stays). Counted, nothing drawn; one gone quiet counts again.
   let revived = false
@@ -840,6 +1086,8 @@ export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly
   if (ev === 'agentLife' && !revived) return false
   // An agent's turn ended: it stops counting now, whatever a list read not yet caught up says.
   if (ev === 'agentEnd') {
+    // its report is read next by a main turn (SESSION.reportTurnMs), whether or not it still counted here
+    d.agentEndAt = now
     let ended = false
     for (const id of agents) {
       if (d.agents.delete(id)) ended = true
@@ -854,6 +1102,9 @@ export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly
     for (const id of d.quietAgents) if (!agents.includes(id)) d.quietAgents.delete(id)
     d.agents = new Map(agents.filter(id => !d.quietAgents.has(id)).map((id): [string, number] => [id, was.get(id) ?? now]))
     const same = was.size === d.agents.size && [...was.keys()].every(id => d.agents.has(id))
+    // An agent starting is someone at work: settled in, he gets up for it. One gone from the list has ended.
+    if ([...d.agents.keys()].some(id => !was.has(id))) d.wrap = false
+    if ([...was.keys()].some(id => !d.agents.has(id))) d.agentEndAt = now
     if (same && !expired) return false
   }
   if (ev === 'busy') {
@@ -861,6 +1112,13 @@ export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly
     d.busy += 1
   } else if (ev === 'busyEnd') d.busy = Math.max(0, d.busy - 1)
   else if (ev === 'note') d.saveAt = now
+  // A turn beginning from none: FOCUS counts from here, and its focus face is still to come.
+  const opening = (ev === 'turn' || ev === 'prompt' || ev === 'turnCall') && d.turn === 'none'
+  // Someone there again (a prompt, a turn but the one reading an agent's report): settled in, he gets up; a prompt
+  // after the session_end call is the session going on, so that turn's end does not settle him.
+  // A turn gets him up too, but for the one reading a background agent's report (SESSION.reportTurnMs).
+  if (ev === 'prompt' || (ev === 'turn' && now - d.agentEndAt > SESSION.reportTurnMs)) d.wrap = false
+  if (ev === 'prompt') d.bye = false
   // The turn: a prompt asks, a start (or a main-loop call) opens it, any main-loop end closes it, whatever its id.
   if (ev === 'turn') d.turn = 'open'
   else if (ev === 'turnCall' && d.turn !== 'open' && (d.turn === 'asked' || d.endAt === -Infinity)) d.turn = 'open'
@@ -868,6 +1126,11 @@ export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly
   else if (ev === 'turnEnd') {
     d.turn = 'none'
     d.endAt = now
+    d.focused = false
+  }
+  if (opening && d.turn !== 'none') {
+    d.turnSince = now
+    d.focused = false
   }
   const life = ev === 'busy' || ev === 'busyEnd' || ev === 'turnCall' || ev === 'step'
   if (ev === 'turn' || ev === 'prompt' || (life && d.turn !== 'none')) d.turnAt = now
@@ -876,7 +1139,10 @@ export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly
   if (ev === 'dream') {
     if (d.mode === 'dream') return false
     if (d.mode === 'work') d.workEndAt = now
-    d.queue = pose === 'asleep' ? [] : momentSteps(pose === 'lie' ? 'lieNapIn' : 'napIn')
+    refundCut(d, now)
+    // Settled in, he gets up to dream (and sits after it).
+    d.wrap = false
+    d.queue = pose === 'asleep' ? [] : pose === 'wrap' ? [...momentSteps('settleOut'), ...momentSteps('napIn')] : momentSteps(pose === 'lie' ? 'lieNapIn' : 'napIn')
     // The kits are not drawn in a dream: after it, they hop out again.
     d.kits = 0
     d.mode = 'dream'
@@ -894,24 +1160,71 @@ export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly
     d.until = now
     return true
   }
-  // While a dream runs, it is what the fox does.
-  if (d.mode === 'dream') return false
+  // While a dream runs, it is what the fox does. The session's end heard meanwhile is kept for after it.
+  if (d.mode === 'dream') {
+    if (ev === 'bye' && !d.wrap) d.bye = true
+    return false
+  }
   // A memory mechanism's moment (the status poll): once a burst, letGo and linked at most once a cooldown; one
   // heard while something holds the stage waits for it (MECH). A feeling likewise, at most once in FEEL.cooldownMs,
   // never lying down or napping, and below every mechanism moment in the one slot (FEEL).
+  // A web search or fetch: sniffAir; a failed call: shakeOff: only at work, each at most once a cooldown, and only
+  // onto a free stage: held, it is stale news, dropped and spending nothing (SESSION).
+  if (ev === 'web' || ev === 'fail') {
+    const sniff = ev === 'web'
+    if (d.mode !== 'work') return false
+    if (now - (sniff ? d.sniffAt : d.shakeAt) < (sniff ? SESSION.sniffAirCooldownMs : SESSION.shakeOffCooldownMs)) return false
+    if (stageHeld(d, now) || d.pending !== null) return false
+    const m = sniff ? 'sniffAir' : 'shakeOff'
+    // Hops queued and not begun come off the count, to hop again after (the kits are not drawn in it).
+    unplanHops(d)
+    beginCool(d, m, [sniff ? 'sniff' : 'shake'], now)
+    d.queue = [...getUp(d), ...momentSteps(m)]
+    d.until = now
+    return true
+  }
+  // The session_end call (or a /clear): at work, its turn's end settles him in; with no turn running, now (SESSION).
+  if (ev === 'bye') {
+    if (d.wrap) return false
+    d.bye = true
+    // A main turn running: its end settles him (agents still running or not).
+    if (d.turn !== 'none') return false
+    // None (a /clear, a reload that lost the turn): now. At work for agents alone, their kits go home first.
+    unplanHops(d)
+    const from = d.mode
+    d.wrap = true
+    d.mode = 'wrap'
+    if (from === 'work') d.workEndAt = now
+    const back = from === 'work' ? kitSteps(d) : []
+    d.queue = [...(back.length > 0 ? back : getUp(d)), ...settle(d)]
+    d.until = now
+    return true
+  }
   if (isMechMoment(ev) || isFeelMoment(ev)) {
     const feel = isFeelMoment(ev)
-    // Asleep (or settling into the nap), only a reminder wakes him; the rest are dropped, not kept for later.
-    if (d.mode === 'nap' && ev !== 'reminded') return false
+    // Asleep or settled in (or settling into either), only MECH.wakes get him up; the rest are dropped, not kept for later.
+    if ((d.mode === 'nap' || d.mode === 'wrap') && (feel || !MECH.wakes.includes(ev))) return false
     if (feel && !feelAllowed(d)) return false
-    if (feel ? now - d.feelAt < FEEL.cooldownMs : MECH.cooled.includes(ev) && now - (d.mechAt[ev] ?? -Infinity) < MECH.cooldownMs) return false
+    let m: MechMoment | FeelMoment = ev
+    if (feel) {
+      if (now - d.feelAt < FEEL.cooldownMs) return false
+    } else {
+      const u = uncooled(d, ev, now)
+      if (u === null) return false
+      m = u
+      // One burst plays one, except a settled following its weighed (the "…", then the "✓"). Checked before the slot:
+      // a feeling waiting there must not let a mechanism moment past the burst (#892's review).
+      const afterWeigh = m === 'settled' && now - (d.mechAt.weighed ?? -Infinity) < MECH.settleAfterWeighMs
+      if (now - d.mechLast < MECH.burstMs && !afterWeigh) return false
+    }
     if (d.pending !== null) {
-      if (slotRank(ev) > slotRank(d.pending.moment)) d.pending = { moment: ev, at: now }
+      // A settled meeting its weighed still waiting in the slot: the two in one.
+      if (m === 'settled' && d.pending.moment === 'weighed' && uncooled(d, 'weighSettle', now) === 'weighSettle') d.pending = { moment: 'weighSettle', at: now }
+      else if (slotRank(m) > slotRank(d.pending.moment)) d.pending = { moment: m, at: now }
       return false
     }
-    if (!feel && now - d.mechLast < MECH.burstMs) return false
     if (stageHeld(d, now)) {
-      d.pending = { moment: ev, at: now }
+      d.pending = { moment: m, at: now }
       // What the schedule planned past the held moment is dropped, so the wait ends with it.
       const last = d.queue.reduce((at, s, i) => (HELD.has(s.moment) ? i : at), -1)
       d.queue = d.queue.slice(0, last + 1)
@@ -920,7 +1233,7 @@ export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly
       return true
     }
     const home = leavingWork(d, now, expired)
-    d.queue = [...home, ...(isFeelMoment(ev) ? feelSteps(d, ev, now, home.length === 0) : mechSteps(d, ev, now, home.length === 0))]
+    d.queue = [...home, ...(isFeelMoment(m) ? feelSteps(d, m, now, home.length === 0) : mechSteps(d, m, now, home.length === 0))]
     d.mode = restMode(d)
     d.until = now
     return true
@@ -929,22 +1242,41 @@ export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly
   // A save while the last one's notepad still runs: it is the same burst, written once.
   if (ev === 'note' && now - d.noteAt < NOTE_SPAN_MS) return false
   if (ev === 'prompt' || ev === 'busy' || ev === 'busyEnd' || ev === 'turn' || ev === 'turnEnd' || ev === 'turnCall' || ev === 'look' || ev === 'agents' || ev === 'agentEnd' || ev === 'agentLife') {
+    // The session_end call's turn ends: he settles in now, even with agents still running (their kits go home first).
+    if (ev === 'turnEnd' && d.bye && d.mode === 'work') d.wrap = true
     // Awake and where he should be (sitting, or at work), it stands: only the clock starts over.
     const to = restMode(d)
     if (d.mode === to) return to === 'work' && kitTarget(d) !== d.kits ? recount(d, now) : false
     const from = d.mode
     d.mode = to
+    // Up from settled in to work, whatever brought him (an agent's life, a call opening a turn): the wrap is over, so
+    // work's end does not drop him back into it.
+    if (from === 'wrap') d.wrap = false
     if (to === 'work' && now - d.workEndAt > WORK.resumeMs) d.workSince = now
     // Content cut inside its opening blink (work again at once: the task-notification turn after an agent's end)
     // was not seen: the stretch's end may still play it.
     if (to === 'work' && now - d.contentAt < CONTENT_SEEN_MS) d.contentAt = -Infinity
     if (from === 'work') d.workEndAt = now
-    // A prompt he hears: he looks up (the head tilt), then goes to work.
-    const looksUp = ev === 'prompt' ? momentSteps('tilt') : []
-    // A lie-down or nap, or one on its way, is called off.
-    if (from === 'lie' || from === 'nap') {
-      d.queue = looksUp.length > 0 ? [...getUp(d), ...looksUp] : pose === 'sit' ? [] : upTo(getUp(d), to)
+    // A prompt he hears: he looks up (the head tilt), then goes to work. After a long quiet he welcomes the person back
+    // instead (a stretch and a hello; from the nap `welcomeNap`, which is its own get-up).
+    const welcome = welcomeBack ? (pose === 'asleep' ? 'welcomeNap' : 'welcome') : 'tilt'
+    const looksUp = ev === 'prompt' ? momentSteps(welcome) : []
+    // A lie-down, a nap or settling in, or one on its way, is called off.
+    if (from === 'lie' || from === 'nap' || from === 'wrap') {
+      // (From a sitting frame of a lie-down on its way: the blink back, unless the face is already the sitting one, as
+      // lieIn's blink is; circleIn's stretch or its look back gets one.)
+      d.queue = looksUp.length > 0 ? [...(welcome === 'welcomeNap' ? [] : getUp(d)), ...looksUp] : upTo(getUp(d), to)
       d.until = now
+      return true
+    }
+    // The pounce, begun: it lands first, then the tilt (PLAYS_OUT). What else was planned after it is dropped.
+    if (from === 'idle' && PLAYS_OUT.has(d.cur.moment) && now < d.stepEnd) {
+      const end = d.queue.findIndex(s => s.moment !== d.cur.moment)
+      const rest = end < 0 ? d.queue : d.queue.slice(0, end)
+      const last = rest.at(-1)?.frame ?? d.cur.frame
+      d.queue = [...rest, ...(looksUp.length > 0 ? [...upFrom(last), ...looksUp] : [])]
+      if (d.until <= d.stepEnd) return false
+      d.until = Math.max(now, d.stepEnd)
       return true
     }
     // Between resting and working: a moment of what really happened (a save, a get-up) plays out first;
@@ -967,8 +1299,8 @@ export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly
   if (ev === 'note') d.noteAt = now
   // Something came to mind as he looks up at a prompt (the recall block lands right after it): the tilt finishes,
   // then a blink, then the moment. The step on screen runs on; the timer already waiting stands.
-  if (ev === 'came' && (d.cur.moment === 'tilt' || d.queue.some(s => s.moment === 'tilt'))) {
-    const last = d.queue.map(s => s.moment).lastIndexOf('tilt')
+  if (ev === 'came' && (LOOKS_UP.has(d.cur.moment) || d.queue.some(s => LOOKS_UP.has(s.moment)))) {
+    const last = d.queue.map(s => LOOKS_UP.has(s.moment)).lastIndexOf(true)
     d.queue = [...d.queue.slice(0, last + 1), ...momentSteps('bridge'), ...variantSteps(d, 'came', rand)]
     d.mode = restMode(d)
     return false
@@ -976,6 +1308,9 @@ export function trigger(d: Director, ev: FoxEvent, now: number, agents: readonly
   // Lying, something coming to mind perks him up where he lies, then he sits up (round 8's lab).
   // Hops queued and not begun are dropped with the queue: their kits come off the count, to hop again after.
   unplanHops(d)
+  // A cooled moment cut before it played out spends nothing; settled in, he gets up for it (settleOut).
+  refundCut(d, now)
+  d.wrap = false
   const home = leavingWork(d, now, expired)
   // A save or a recall plays one of its variants (lying, `came` stays `cameLie`).
   const play = (): Step[] => (ev === 'note' || ev === 'came' ? variantSteps(d, ev, rand) : momentSteps(ev))
@@ -1170,6 +1505,12 @@ export const TEXT_256: Readonly<Record<string, string>> = {
   '#ff77aa': '#ff87af', // the heart of warm (kept off the nose's #ffaf87)
   '#ddddee': '#d7d7ff', // the "?" of curious
   '#9999aa': '#8787af', // the puff of angry
+  '#77dd66': '#87d75f', // the check of settled
+  '#ffcc33': '#ffd700', // the star of becameCore (kept off the spark's #ffd75f and the pencil's #ffaf00)
+  '#bbccbb': '#afd7af', // the air sniffAir smells
+  '#aaaabb': '#a8a8a8', // the ticks of shakeOff (a grey on the grey ramp, which lands on itself)
+  '#ffaa77': '#ff875f', // the butterfly of flutter (kept off the nose's #ffaf87 and the leaf's #ffaf5f)
+  '#99cc55': '#afd75f', // the beetle of pounce (kept off the check's #87d75f)
 }
 
 /** The 256-colour cube's levels, and the value each is spelt with so chalk's rounding and the nearest both land on it. */
@@ -1252,14 +1593,28 @@ export function runs(line: readonly FineCell[]): FineCell[] {
 
 // ── image: the PNG files ────────────────────────────────────────────────────
 
+/** Effects with a PNG of their own (`png.fx`): a pair of a frame and only these is prebuilt; any other is laid at run time. */
+const PNG_FX: ReadonlySet<string> = new Set(Object.keys(ART.png.fx))
+
+/** Whether a step's effects are all prebuilt into its PNG (no effects: the frame's own PNG). build.ts keeps the same rule. */
+export function prebuiltFx(fx: readonly FxRef[]): boolean {
+  return fx.every(([name]) => PNG_FX.has(name))
+}
+
 /**
  * The PNGs `tools/fox-art/build.ts` writes to `art/fox/<key>.png`: every frame, and every frame + effects pair a
- * moment draws (`frame+fx+fx`, as `stepKey` spells it).
+ * moment draws (`frame+fx+fx`, as `stepKey` spells it) whose effects all have a PNG of their own. Round 9 batch 4's
+ * effects have none (the plugin directory's 512 files): they are laid over the frame as it is drawn (`laidFx`).
  */
 export const PNG_FRAMES: ReadonlySet<string> = new Set([
   ...Object.keys(ART.png.frames),
-  ...Object.values(MOMENTS).flatMap(m => m.filter(s => s.length > 2).map(([frame, , ...fx]) => stepKey({ frame, fx }))),
+  ...Object.values(MOMENTS).flatMap(m => m.filter(s => s.length > 2 && prebuiltFx(s.slice(2) as FxRef[])).map(([frame, , ...fx]) => stepKey({ frame, fx }))),
 ])
+
+/** Whether the picture tiers lay this step's effects over its frame as they draw it: no PNG holds the pair. */
+export function laidFx(step: Pick<Step, 'frame' | 'fx'>): boolean {
+  return step.fx.length > 0 && !PNG_FRAMES.has(stepKey(step))
+}
 
 /** Where the PNGs sit, from the plugin's folder: the repository's plugin, or this folder as a plugin of its own. */
 export const PNG_DIRS = ['hooks/sidebar/art/fox', 'art/fox'] as const
@@ -1275,6 +1630,57 @@ export const PNG_SCALE = 3
 
 /** The PNGs' pixel size, for a test. */
 export const PNG_SIZE = [ART.png.box[0] * PNG_SCALE, ART.png.box[1] * PNG_SCALE] as const
+
+/**
+ * The picture of a step whose effects are laid at run time (`laidFx`), as RGBA pixels at the PNGs' size (round 9
+ * batch 4): the frame's native rows (`fox-art-native.ts`, written by build.ts for exactly these frames) scaled by
+ * PNG_SCALE, each effect's native pixels (`fxNative`, `fxPalette`) laid over at its `png.fxPlace`, clipped at the box.
+ * The same pixels build.ts would have written as a PNG (it lays fxNative's drawing the same way; a test holds the two
+ * equal on the shipped pairs). Null for a frame with no native rows (the caller draws the frame's PNG alone).
+ */
+export function pngPixels(step: Pick<Step, 'frame' | 'fx'>): { width: number; height: number; rgba: Uint8Array } | null {
+  const rows = (FOX_NATIVE.frames as Readonly<Record<string, readonly string[]>>)[step.frame]
+  if (rows === undefined) return null
+  const [W, H] = PNG_SIZE
+  const k = PNG_SCALE
+  const rgba = new Uint8Array(W * H * 4)
+  const paint = (x: number, y: number, c: number): void => {
+    for (let dy = 0; dy < k; dy++) {
+      const Y = y * k + dy
+      if (Y < 0 || Y >= H) continue
+      for (let dx = 0; dx < k; dx++) {
+        const X = x * k + dx
+        if (X < 0 || X >= W) continue
+        const o = (Y * W + X) * 4
+        rgba[o] = c >> 16
+        rgba[o + 1] = (c >> 8) & 255
+        rgba[o + 2] = c & 255
+        rgba[o + 3] = 255
+      }
+    }
+  }
+  const pal = (FOX_NATIVE.palette as readonly string[]).map(hexNum)
+  rows.forEach((row, y) => {
+    for (let x = 0; x < row.length; x++) {
+      const ch = row[x] ?? '.'
+      if (ch !== '.') paint(x, y, pal[parseInt(ch, 36)] ?? 0)
+    }
+  })
+  const native = ART.fxNative as unknown as Readonly<Record<string, readonly string[]>>
+  const places = ART.png.fxPlace as Readonly<Record<string, readonly number[]>>
+  for (const [name, place] of step.fx) {
+    const p = places[place]
+    const r = native[name]
+    if (p === undefined || r === undefined) continue
+    r.forEach((row, y) => {
+      ;[...row].forEach((ch, x) => {
+        const c = FX_PAL[ch]
+        if (c !== undefined) paint((p[0] ?? 0) + x, (p[1] ?? 0) + y, hexNum(c))
+      })
+    })
+  }
+  return { width: W, height: H, rgba }
+}
 
 // ── the module's own ────────────────────────────────────────────────────────
 
